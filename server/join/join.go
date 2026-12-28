@@ -15,15 +15,20 @@
 package join
 
 import (
+	"context"
+	goerrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -38,10 +43,11 @@ import (
 const (
 	// privateDirMode grants owner to make/remove files inside the directory.
 	privateDirMode = 0700
-)
 
-// listMemberRetryTimes is the retry times of list member.
-var listMemberRetryTimes = 20
+	// Allow another member to publish its name and pass etcd's health check.
+	joinTimeout       = 45 * time.Second
+	joinRetryInterval = 500 * time.Millisecond
+)
 
 // PrepareJoinCluster sends MemberAdd command to PD cluster,
 // and returns the initial configuration of the PD cluster.
@@ -127,127 +133,52 @@ func PrepareJoinCluster(cfg *config.Config) error {
 	}
 	defer client.Close()
 
-	// A non-linearizable list is enough to determine this member's own state
-	// (existed / joinedFailedToStart / abnormal); it must not require quorum so a
-	// member re-joining after a failed start can still recover.
-	listResp, err := etcdutil.ListEtcdMembers(client.Ctx(), client)
-	if err != nil {
-		return err
-	}
-
-	existed := false
-	joinedFailedToStart := false
+	ctx, cancel := context.WithTimeout(client.Ctx(), joinTimeout)
+	defer cancel()
 	advertisePeerURLs := strings.Split(cfg.AdvertisePeerUrls, ",")
-	for _, m := range listResp.Members {
-		if len(m.Name) == 0 {
-			if slice.EqualWithoutOrder(m.PeerURLs, advertisePeerURLs) {
-				log.Warn("the PD is already in the cluster but previously failed to start after join", zap.Any("member", m))
-				joinedFailedToStart = true
-			} else {
-				log.Error("there is an abnormal joined member in the current member list",
-					zap.Uint64("id", m.ID),
-					zap.Strings("peer-urls", m.PeerURLs),
-					zap.Strings("client-urls", m.ClientURLs))
-				return errors.Errorf("there is a member %d that has not joined successfully", m.ID)
-			}
-		}
-		if m.Name == cfg.Name {
-			existed = true
-		}
-	}
-
-	// - A failed PD re-joins the previous cluster.
-	if existed {
-		return errors.New("missing data or join a duplicated pd")
-	}
-
-	// Reject a member whose advertised client URL is already used by another
-	// member, before MemberAdd and before the local etcd publishes its
-	// attributes, so a duplicate never enters the member list. See issue #10999.
-	advertiseClientURLs := strings.Split(cfg.AdvertiseClientUrls, ",")
-	if joinedFailedToStart {
-		// Recovery re-join: this member's peer was already added but never
-		// started, so the cluster may be at 1/2 quorum. Reuse the
-		// non-linearizable list already fetched instead of issuing a
-		// quorum-dependent linearizable read, so recovery is never blocked.
-		if cerr := checkClientURLConflict(advertiseClientURLs, advertisePeerURLs, listResp.Members); cerr != nil {
-			return cerr
-		}
-	} else {
-		// Genuinely new member: use a linearizable list so a stale/lagging local
-		// view cannot miss a conflict that has already been published; a genuine
-		// join needs quorum for MemberAdd anyway.
-		linResp, lerr := etcdutil.ListEtcdMembersLinearizable(client.Ctx(), client)
-		if lerr != nil {
-			return lerr
-		}
-		if cerr := checkClientURLConflict(advertiseClientURLs, advertisePeerURLs, linResp.Members); cerr != nil {
-			return cerr
-		}
-	}
-
-	var addResp *clientv3.MemberAddResponse
-
+	var id uint64
+	listMemberRetryTimes := 20
 	failpoint.Inject("addMemberFailed", func() {
 		listMemberRetryTimes = 2
 		failpoint.Goto("LabelSkipAddMember")
 	})
-	// - A new PD joins an existing cluster.
-	// - A deleted PD joins to previous cluster.
-	{
-		// No need to add member if the PD is already in the cluster.
-		if !joinedFailedToStart {
-			// First adds member through the API
-			addResp, err = etcdutil.AddEtcdMember(client, []string{cfg.AdvertisePeerUrls})
-			if err != nil {
-				return err
-			}
-		}
+	id, err = joinMember(ctx, client, cfg, advertisePeerURLs)
+	if err != nil {
+		return err
 	}
+
 	failpoint.Label("LabelSkipAddMember")
-
-	var (
-		pds      []string
-		listSucc bool
-	)
-
+	var pds []string
 	for range listMemberRetryTimes {
-		listResp, err = etcdutil.ListEtcdMembers(client.Ctx(), client)
+		// MemberAdd has already succeeded. Only retry reads from here on.
+		listResp, err := listJoinMembers(ctx, client, cfg, advertisePeerURLs, false)
 		if err != nil {
 			return err
 		}
-
-		pds = []string{}
-		for _, memb := range listResp.Members {
-			n := memb.Name
-			if addResp != nil && memb.ID == addResp.Member.ID {
-				n = cfg.Name
-				listSucc = true
+		pds = pds[:0]
+		found := false
+		for _, m := range listResp.Members {
+			name := m.Name
+			if m.ID == id {
+				name = cfg.Name
+				found = true
 			}
-			if len(n) == 0 {
-				if joinedFailedToStart && slice.EqualWithoutOrder(memb.PeerURLs, advertisePeerURLs) {
-					n = cfg.Name
-					listSucc = true
-				} else {
-					log.Error("there is an abnormal joined member in the current member list",
-						zap.Uint64("id", memb.ID),
-						zap.Strings("peer-urls", memb.PeerURLs),
-						zap.Strings("client-urls", memb.ClientURLs))
-					return errors.Errorf("there is a member %d that has not joined successfully", memb.ID)
-				}
-			}
-			for _, m := range memb.PeerURLs {
-				pds = append(pds, fmt.Sprintf("%s=%s", n, m))
+			for _, addr := range m.PeerURLs {
+				pds = append(pds, fmt.Sprintf("%s=%s", name, addr))
 			}
 		}
-
-		if listSucc {
+		if found {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		pds = nil
+		select {
+		case <-ctx.Done():
+			return errors.WithStack(ctx.Err())
+		case <-time.After(joinRetryInterval):
+		}
 	}
-	if !listSucc {
-		return errors.Errorf("join failed, adds the new member %s may failed", cfg.Name)
+	if len(pds) == 0 {
+		return errors.Errorf("join failed, new member %s is missing from the member list", cfg.Name)
 	}
 
 	initialCluster = strings.Join(pds, ",")
@@ -259,6 +190,112 @@ func PrepareJoinCluster(cfg *config.Config) error {
 	}
 
 	return nil
+}
+
+func isJoinTimeout(err error) bool {
+	return goerrors.Is(err, context.DeadlineExceeded) || goerrors.Is(err, rpctypes.ErrTimeout) ||
+		status.Code(errors.Cause(err)) == codes.DeadlineExceeded
+}
+
+// listJoinMembers waits for other peers to publish their identities. An
+// unnamed entry for our own peer URLs is a recoverable failed start.
+func listJoinMembers(
+	ctx context.Context, client *clientv3.Client, cfg *config.Config, peerURLs []string, linearizable bool,
+) (*clientv3.MemberListResponse, error) {
+	list := etcdutil.ListEtcdMembers
+	if linearizable {
+		list = etcdutil.ListEtcdMembersLinearizable
+	}
+	var waitingFor uint64
+	for {
+		resp, err := list(ctx, client)
+		if err != nil {
+			// Even a read can time out while the new peer restores quorum.
+			if !isJoinTimeout(err) {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(joinRetryInterval):
+				continue
+			}
+		}
+		var pending uint64
+		for _, m := range resp.Members {
+			if m.Name == cfg.Name {
+				return nil, errors.New("missing data or join a duplicated pd")
+			}
+			if m.Name == "" && !slice.EqualWithoutOrder(m.PeerURLs, peerURLs) {
+				pending = m.ID
+			}
+		}
+		if pending == 0 {
+			return resp, nil
+		}
+		if pending != waitingFor {
+			log.Info("waiting for another etcd member to publish its name", zap.Uint64("id", pending))
+			waitingFor = pending
+		}
+		failpoint.InjectCall("waitForPeerPublication")
+		select {
+		case <-ctx.Done():
+			return nil, errors.Annotatef(ctx.Err(), "there is a member %d that has not joined successfully", pending)
+		case <-time.After(joinRetryInterval):
+		}
+	}
+}
+
+func joinMember(ctx context.Context, client *clientv3.Client, cfg *config.Config, peerURLs []string) (uint64, error) {
+	clientURLs := strings.Split(cfg.AdvertiseClientUrls, ",")
+	var timedOut error
+	var priorSize int
+	for {
+		// A failed start or lost MemberAdd response may leave only 1/2
+		// members running. Recover our entry with a local read in that case.
+		// A fresh add needs quorum and must recheck against a current view.
+		var current *clientv3.MemberListResponse
+		var err error
+		for _, linearizable := range []bool{false, true} {
+			current, err = listJoinMembers(ctx, client, cfg, peerURLs, linearizable)
+			if err != nil {
+				return 0, err
+			}
+			for _, m := range current.Members {
+				if m.Name == "" && slice.EqualWithoutOrder(m.PeerURLs, peerURLs) {
+					return m.ID, checkClientURLConflict(clientURLs, peerURLs, current.Members)
+				}
+			}
+		}
+		if err := checkClientURLConflict(clientURLs, peerURLs, current.Members); err != nil {
+			return 0, err
+		}
+		// Raft can ignore a simultaneous configuration change. After an
+		// ambiguous timeout, only try again if another member was added.
+		if timedOut != nil && len(current.Members) <= priorSize {
+			return 0, errors.WithStack(timedOut)
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, etcdutil.DefaultRequestTimeout)
+		added, err := client.MemberAdd(attemptCtx, peerURLs)
+		cancel()
+		if err == nil {
+			return added.Member.ID, nil
+		}
+		switch {
+		case isJoinTimeout(err):
+			timedOut, priorSize = err, len(current.Members)
+		case goerrors.Is(err, rpctypes.ErrMemberNotEnoughStarted), goerrors.Is(err, rpctypes.ErrUnhealthy):
+			// etcd rejected the change while another member was starting.
+			timedOut = nil
+		default:
+			return 0, errors.WithStack(err)
+		}
+		select {
+		case <-ctx.Done():
+			return 0, errors.WithStack(err)
+		case <-time.After(joinRetryInterval):
+		}
+	}
 }
 
 func isDataExist(d string) bool {

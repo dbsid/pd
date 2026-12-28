@@ -21,6 +21,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
@@ -80,6 +82,8 @@ func TestSimpleJoin(t *testing.T) {
 func TestFailedAndDeletedPDJoinsPreviousCluster(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
+	originalTimeout := server.EtcdStartTimeout
+	t.Cleanup(func() { server.EtcdStartTimeout = originalTimeout })
 	server.EtcdStartTimeout = 10 * time.Second
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
@@ -112,6 +116,8 @@ func TestFailedAndDeletedPDJoinsPreviousCluster(t *testing.T) {
 func TestDeletedPDJoinsPreviousCluster(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
+	originalTimeout := server.EtcdStartTimeout
+	t.Cleanup(func() { server.EtcdStartTimeout = originalTimeout })
 	server.EtcdStartTimeout = 10 * time.Second
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
@@ -262,4 +268,37 @@ func waitForHealthyMembers(t *testing.T, cluster *tests.TestCluster) {
 		// Keep the existing health window required before another membership change.
 		return time.Since(healthySince) >= 5*time.Second
 	})
+}
+
+func TestJoinDuringPeerPublication(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+
+	// MemberAdd has committed, but pd2 has not published its name yet.
+	pd2, err := cluster.Join(ctx)
+	re.NoError(err)
+	const fp = "github.com/tikv/pd/server/join/waitForPeerPublication"
+	started := false
+	re.NoError(failpoint.EnableCall(fp, func() {
+		if !started {
+			started = true
+			re.NoError(pd2.Run())
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+	pd3, err := cluster.Join(ctx)
+	re.NoError(err)
+	re.True(started)
+	re.NoError(pd3.Run())
+	members, err := etcdutil.ListEtcdMembersLinearizable(ctx, pd3.GetEtcdClient())
+	re.NoError(err)
+	re.Len(members.Members, 3)
+	for _, m := range members.Members {
+		re.NotEmpty(m.Name)
+	}
 }
