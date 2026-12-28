@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -36,6 +37,36 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestBootstrapAfterEmptyRegionSync(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.UseRegionStorage = true
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	s := leader.GetServer()
+
+	// Reproduce a follower's empty local load before it becomes leader.
+	re.NoError(storage.TryLoadRegionsOnce(ctx, s.GetStorage(), s.GetBasicCluster().CheckAndPutRegion))
+	re.Empty(s.GetBasicCluster().GetRegions())
+	re.NoError(leader.BootstrapCluster())
+
+	// If TiKV misses the bootstrap response it needs this Region before
+	// it can start sending heartbeats.
+	const firstRegionID = 2 // tests.TestServer.BootstrapCluster
+	var saved metapb.Region
+	ok, err := s.GetStorage().LoadRegion(firstRegionID, &saved)
+	re.NoError(err)
+	re.True(ok)
+	region := leader.GetRegionInfoByID(firstRegionID)
+	re.NotNil(region)
+	re.True(proto.Equal(&saved, region.GetMeta()))
 }
 
 func TestRegionSyncer(t *testing.T) {
