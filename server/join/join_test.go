@@ -139,52 +139,113 @@ func TestJoinMemberListTimeout(t *testing.T) {
 // Reproduce the resulting membership directly, keeping three running voters so
 // the fixture can deterministically add both peers without a bootstrap race.
 func TestJoinAlreadyAdmittedPeers(t *testing.T) {
+	t.Run("lower ID loses reply", func(t *testing.T) { testAdmittedPeers(t, 0) })
+	t.Run("higher ID loses reply", func(t *testing.T) { testAdmittedPeers(t, 1) })
+}
+
+func testAdmittedPeers(t *testing.T, lost int) {
 	re := require.New(t)
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 3, nil)
-	defer clean()
+	_, seed, clean := etcdutil.NewTestEtcdCluster(t, 3, nil)
+	t.Cleanup(clean)
 	ctx, cancel := context.WithTimeout(t.Context(), joinTimeout)
 	defer cancel()
+	before, err := seed.MemberList(ctx)
+	re.NoError(err)
+	// Replay the pre-admission view and lose just one caller's response.
+	// Subsequent reads use real etcd membership, including both committed adds.
+	loseReply := false
+	interceptor := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if loseReply {
+			switch req.(type) {
+			case *etcdserverpb.MemberListRequest:
+				reply.(*etcdserverpb.MemberListResponse).Members = before.Members
+				return nil
+			case *etcdserverpb.MemberAddRequest:
+				loseReply = false
+				return context.DeadlineExceeded
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   seed.Endpoints(),
+		DialOptions: []grpc.DialOption{grpc.WithUnaryInterceptor(interceptor)},
+	})
+	re.NoError(err)
+	t.Cleanup(func() { re.NoError(client.Close()) })
 	peers := []*embed.Config{etcdutil.NewTestEtcdConfig(), etcdutil.NewTestEtcdConfig()}
-	admitted := make(map[uint64]string)
-	for _, peer := range peers {
+	ids := make([]uint64, len(peers))
+	for i, peer := range peers {
 		peer.Dir = t.TempDir()
-		added, err := client.MemberAdd(ctx, []string{peer.AdvertisePeerUrls[0].String()})
+		added, err := seed.MemberAdd(ctx, []string{peer.AdvertisePeerUrls[0].String()})
 		re.NoError(err)
-		admitted[added.Member.ID] = peer.Name
+		ids[i] = added.Member.ID
+	}
+	if ids[0] > ids[1] {
+		peers[0], peers[1] = peers[1], peers[0]
+		ids[0], ids[1] = ids[1], ids[0]
 	}
 
-	const fp = "github.com/tikv/pd/server/join/waitForPeerPublication"
-	re.NoError(failpoint.EnableCall(fp, func() { t.Fatal("admitted peers cannot wait for one another") }))
-	defer func() { re.NoError(failpoint.Disable(fp)) }()
-	for _, peer := range peers {
-		cfg := &config.Config{
+	configFor := func(peer *embed.Config) *config.Config {
+		return &config.Config{
 			Name:                peer.Name,
 			DataDir:             peer.Dir,
 			Join:                client.Endpoints()[0],
 			AdvertisePeerUrls:   peer.AdvertisePeerUrls[0].String(),
 			AdvertiseClientUrls: peer.AdvertiseClientUrls[0].String(),
 		}
+	}
+	start := func(peer *embed.Config) {
+		cfg := configFor(peer)
 		re.NoError(PrepareJoinCluster(cfg))
 		peer.InitialCluster, peer.ClusterState = cfg.InitialCluster, cfg.InitialClusterState
-	}
-	for _, peer := range peers {
 		server, err := embed.StartEtcd(peer)
 		re.NoError(err)
-		defer server.Close()
+		t.Cleanup(server.Close)
 		select {
 		case <-server.Server.ReadyNotify():
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
 	}
+
+	recoverAdmission := func(i int) {
+		loseReply = i == lost
+		cfg := configFor(peers[i])
+		id, err := joinMember(ctx, client, cfg, []string{cfg.AdvertisePeerUrls})
+		re.NoError(err)
+		re.False(loseReply)
+		re.Equal(ids[i], id)
+	}
+
+	// The higher ID must wait. The lower ID must be able to start while
+	// the other peer is unnamed; otherwise both listeners can block in
+	// etcd's synchronous peer version checks.
+	const fp = "github.com/tikv/pd/server/join/waitForPeerPublication"
+	higher, started := false, false
+	re.NoError(failpoint.EnableCall(fp, func() {
+		if !higher {
+			t.Fatal("the lowest admitted member must start first")
+		}
+		if !started {
+			started = true
+			start(peers[0])
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+	recoverAdmission(0)
+	higher = true
+	recoverAdmission(1)
+	re.True(started)
+	start(peers[1])
 	members, err := client.MemberList(ctx)
 	re.NoError(err)
 	re.Len(members.Members, 5)
+	names := make(map[uint64]string)
 	for _, m := range members.Members {
-		if name, ok := admitted[m.ID]; ok {
-			re.Equal(name, m.Name)
-			delete(admitted, m.ID)
-		}
+		names[m.ID] = m.Name
 	}
-	re.Empty(admitted)
+	for i, id := range ids {
+		re.Equal(peers[i].Name, names[id])
+	}
 }

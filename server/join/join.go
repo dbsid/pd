@@ -216,8 +216,10 @@ func isJoinTimeout(err error) bool {
 }
 
 // listJoinMembers waits for other peers to publish before admitting a new member.
-// Once our own peer URLs are already registered, we must start to restore quorum.
 // Concurrent MemberAdd requests can both commit before either peer publishes.
+// Let the smallest admitted ID start first to restore quorum. Starting both at
+// once can deadlock etcd: each listener waits for the other's version response
+// before it starts serving peer traffic.
 func listJoinMembers(
 	ctx context.Context, client *clientv3.Client, cfg *config.Config, peerURLs []string, linearizable bool,
 ) (*clientv3.MemberListResponse, error) {
@@ -240,8 +242,7 @@ func listJoinMembers(
 				continue
 			}
 		}
-		var pending uint64
-		admitted := false
+		var pending, admitted uint64
 		for _, m := range resp.Members {
 			if m.Name == cfg.Name {
 				return nil, errors.New("missing data or join a duplicated pd")
@@ -250,12 +251,12 @@ func listJoinMembers(
 				continue
 			}
 			if slice.EqualWithoutOrder(m.PeerURLs, peerURLs) {
-				admitted = true
-			} else {
+				admitted = m.ID
+			} else if pending == 0 || m.ID < pending {
 				pending = m.ID
 			}
 		}
-		if pending == 0 || admitted {
+		if pending == 0 || (admitted != 0 && admitted < pending) {
 			return resp, nil
 		}
 		if pending != waitingFor {
