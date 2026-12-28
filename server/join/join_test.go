@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -132,4 +133,58 @@ func TestJoinMemberListTimeout(t *testing.T) {
 	re.NoError(err)
 	re.True(timedOut)
 	re.NotZero(id)
+}
+
+// Both MemberAdd requests can commit before either process publishes its name.
+// Reproduce the resulting membership directly, keeping three running voters so
+// the fixture can deterministically add both peers without a bootstrap race.
+func TestJoinAlreadyAdmittedPeers(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 3, nil)
+	defer clean()
+	ctx, cancel := context.WithTimeout(t.Context(), joinTimeout)
+	defer cancel()
+	peers := []*embed.Config{etcdutil.NewTestEtcdConfig(), etcdutil.NewTestEtcdConfig()}
+	admitted := make(map[uint64]string)
+	for _, peer := range peers {
+		peer.Dir = t.TempDir()
+		added, err := client.MemberAdd(ctx, []string{peer.AdvertisePeerUrls[0].String()})
+		re.NoError(err)
+		admitted[added.Member.ID] = peer.Name
+	}
+
+	const fp = "github.com/tikv/pd/server/join/waitForPeerPublication"
+	re.NoError(failpoint.EnableCall(fp, func() { t.Fatal("admitted peers cannot wait for one another") }))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+	for _, peer := range peers {
+		cfg := &config.Config{
+			Name:                peer.Name,
+			DataDir:             peer.Dir,
+			Join:                client.Endpoints()[0],
+			AdvertisePeerUrls:   peer.AdvertisePeerUrls[0].String(),
+			AdvertiseClientUrls: peer.AdvertiseClientUrls[0].String(),
+		}
+		re.NoError(PrepareJoinCluster(cfg))
+		peer.InitialCluster, peer.ClusterState = cfg.InitialCluster, cfg.InitialClusterState
+	}
+	for _, peer := range peers {
+		server, err := embed.StartEtcd(peer)
+		re.NoError(err)
+		defer server.Close()
+		select {
+		case <-server.Server.ReadyNotify():
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	members, err := client.MemberList(ctx)
+	re.NoError(err)
+	re.Len(members.Members, 5)
+	for _, m := range members.Members {
+		if name, ok := admitted[m.ID]; ok {
+			re.Equal(name, m.Name)
+			delete(admitted, m.ID)
+		}
+	}
+	re.Empty(admitted)
 }

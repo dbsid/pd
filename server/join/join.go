@@ -155,13 +155,31 @@ func PrepareJoinCluster(cfg *config.Config) error {
 		if err != nil {
 			return err
 		}
+		if err := checkClientURLConflict(strings.Split(cfg.AdvertiseClientUrls, ","), advertisePeerURLs, listResp.Members); err != nil {
+			return err
+		}
 		pds = pds[:0]
 		found := false
+		names := map[string]bool{cfg.Name: true}
+		for _, m := range listResp.Members {
+			if m.Name != "" {
+				names[m.Name] = true
+			}
+		}
 		for _, m := range listResp.Members {
 			name := m.Name
 			if m.ID == id {
 				name = cfg.Name
 				found = true
+			} else if name == "" {
+				// etcd joins an existing cluster by matching peer URLs. Give
+				// each unpublished peer a distinct local map key so its URLs
+				// stay together. Only the peer itself publishes its real name.
+				name = fmt.Sprintf("unstarted-%x", m.ID)
+				for names[name] {
+					name += "_"
+				}
+				names[name] = true
 			}
 			for _, addr := range m.PeerURLs {
 				pds = append(pds, fmt.Sprintf("%s=%s", name, addr))
@@ -197,8 +215,9 @@ func isJoinTimeout(err error) bool {
 		status.Code(errors.Cause(err)) == codes.DeadlineExceeded
 }
 
-// listJoinMembers waits for other peers to publish their identities. An
-// unnamed entry for our own peer URLs is a recoverable failed start.
+// listJoinMembers waits for other peers to publish before admitting a new member.
+// Once our own peer URLs are already registered, we must start to restore quorum.
+// Concurrent MemberAdd requests can both commit before either peer publishes.
 func listJoinMembers(
 	ctx context.Context, client *clientv3.Client, cfg *config.Config, peerURLs []string, linearizable bool,
 ) (*clientv3.MemberListResponse, error) {
@@ -222,15 +241,21 @@ func listJoinMembers(
 			}
 		}
 		var pending uint64
+		admitted := false
 		for _, m := range resp.Members {
 			if m.Name == cfg.Name {
 				return nil, errors.New("missing data or join a duplicated pd")
 			}
-			if m.Name == "" && !slice.EqualWithoutOrder(m.PeerURLs, peerURLs) {
+			if m.Name != "" {
+				continue
+			}
+			if slice.EqualWithoutOrder(m.PeerURLs, peerURLs) {
+				admitted = true
+			} else {
 				pending = m.ID
 			}
 		}
-		if pending == 0 {
+		if pending == 0 || admitted {
 			return resp, nil
 		}
 		if pending != waitingFor {
