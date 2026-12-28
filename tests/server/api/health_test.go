@@ -17,12 +17,16 @@ package api
 import (
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/pingcap/failpoint"
+
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/api"
 	"github.com/tikv/pd/tests"
@@ -93,4 +97,29 @@ func checkSliceResponse(re *require.Assertions, body []byte, servers map[string]
 		}
 		re.True(h.Health)
 	}
+}
+
+func TestHealthDuringClientStartup(t *testing.T) {
+	re := require.New(t)
+	cluster, err := tests.NewTestCluster(t.Context(), 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+
+	pd := cluster.GetServer("pd1")
+	addr := pd.GetAddr() + "/pd/api/v1/health"
+	var code int
+	var requestErr error
+	const fp = "github.com/tikv/pd/server/beforeStartHTTPClient"
+	re.NoError(failpoint.EnableCall(fp, func() {
+		requestErr = testutil.CheckGetJSON(tests.TestDialClient, addr, nil, func(_ []byte, status int, _ http.Header) {
+			code = status
+		})
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+	re.NoError(pd.Run())
+	re.NoError(requestErr)
+	re.Equal(http.StatusServiceUnavailable, code)
+	re.NotEmpty(cluster.WaitLeader())
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, addr, nil, testutil.StatusOK(re)))
 }
