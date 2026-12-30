@@ -182,6 +182,12 @@ func (t *SlowLogTxn) Then(ops ...clientv3.Op) clientv3.Txn {
 	return t
 }
 
+// Else keeps the timeout cleanup and latency metrics on conditional writes.
+func (t *SlowLogTxn) Else(ops ...clientv3.Op) clientv3.Txn {
+	t.Txn = t.Txn.Else(ops...)
+	return t
+}
+
 // Commit implements Txn Commit interface.
 func (t *SlowLogTxn) Commit() (*clientv3.TxnResponse, error) {
 	start := time.Now()

@@ -456,21 +456,11 @@ func (m *Member) GetMemberDeployPath(id uint64) (string, error) {
 
 // SetMemberDeployPath saves a member's binary deploy path.
 func (m *Member) SetMemberDeployPath(id uint64) error {
-	key := keypath.MemberBinaryDeployPath(id)
-	txn := kv.NewSlowLogTxn(m.client)
 	execPath, err := os.Executable()
-	deployPath := filepath.Dir(execPath)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	res, err := txn.Then(clientv3.OpPut(key, deployPath)).Commit()
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if !res.Succeeded {
-		return errors.New("failed to save deploy path")
-	}
-	return nil
+	return m.saveMemberMetadata(keypath.MemberBinaryDeployPath(id), filepath.Dir(execPath))
 }
 
 // GetMemberBinaryVersion loads a member's binary version.
@@ -501,30 +491,42 @@ func (m *Member) GetMemberGitHash(id uint64) (string, error) {
 
 // SetMemberBinaryVersion saves a member's binary version.
 func (m *Member) SetMemberBinaryVersion(id uint64, releaseVersion string) error {
-	key := keypath.MemberBinaryVersionPath(id)
-	txn := kv.NewSlowLogTxn(m.client)
-	res, err := txn.Then(clientv3.OpPut(key, releaseVersion)).Commit()
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if !res.Succeeded {
-		return errors.New("failed to save binary version")
-	}
-	return nil
+	return m.saveMemberMetadata(keypath.MemberBinaryVersionPath(id), releaseVersion)
 }
 
 // SetMemberGitHash saves a member's git hash.
 func (m *Member) SetMemberGitHash(id uint64, gitHash string) error {
-	key := keypath.MemberGitHashPath(id)
-	txn := kv.NewSlowLogTxn(m.client)
-	res, err := txn.Then(clientv3.OpPut(key, gitHash)).Commit()
-	if err != nil {
-		return errors.WithStack(err)
+	return m.saveMemberMetadata(keypath.MemberGitHashPath(id), gitHash)
+}
+
+// Only the starting member writes these keys. A timeout during an etcd leader
+// change is ambiguous: compare and set in the same transaction so replaying a
+// committed write does not create another revision.
+func (m *Member) saveMemberMetadata(key, value string) error {
+	// Allow several default election intervals, including a full 10s
+	// client-side transaction timeout. Bound both RPCs and backoff.
+	ctx, cancel := context.WithTimeout(m.client.Ctx(), 20*time.Second)
+	defer cancel()
+	backoff := checkFailBackoffDuration
+	for attempt := 1; ; attempt++ {
+		_, err := kv.NewSlowLogTxnWithContext(ctx, m.client).
+			If(clientv3.Compare(clientv3.Value(key), "=", value)).
+			Else(clientv3.OpPut(key, value)).
+			Commit()
+		if err == nil {
+			return nil
+		}
+		if !etcdutil.IsTransientRPCError(ctx, err) {
+			return errors.Annotatef(err, "failed to save member metadata %s", key)
+		}
+		log.Warn("retrying member metadata write", zap.String("key", key), zap.Int("attempt", attempt), errs.ZapError(err))
+		select {
+		case <-ctx.Done():
+			return errors.Annotatef(ctx.Err(), "failed to save member metadata %s", key)
+		case <-time.After(backoff):
+			backoff = min(2*backoff, 2*time.Second)
+		}
 	}
-	if !res.Succeeded {
-		return errors.New("failed to save git hash")
-	}
-	return nil
 }
 
 // Close gracefully shuts down all servers/listeners.
