@@ -189,6 +189,7 @@ var localOnlyPaths = []string{
 	"/pd/api/v1/admin/log",
 	"/pd/api/v1/status",
 	"/pd/api/v1/health",
+	"/pd/health",
 	"/pd/api/v1/ping",
 	"/pd/api/v1/version",
 	"/pd/api/v1/debug/pprof",

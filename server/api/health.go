@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/cluster"
 )
@@ -55,6 +56,12 @@ func newHealthHandler(svr *server.Server, rd *render.Render) *healthHandler {
 //	@Failure	503	{string}	string	"PD server is not ready."
 //	@Router		/health [get]
 func (h *healthHandler) GetHealthStatus(w http.ResponseWriter, _ *http.Request) {
+	// The embedded listener accepts requests before startClient finishes.
+	// The running flag publishes both the etcd and HTTP clients together.
+	if h.svr.IsClosed() {
+		h.rd.JSON(w, http.StatusServiceUnavailable, errs.ErrEtcdNotStarted.Error())
+		return
+	}
 	client := h.svr.GetClient()
 	members, err := cluster.GetMembers(client)
 	if err != nil {

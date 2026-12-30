@@ -67,8 +67,14 @@ func newConfHandler(svr *server.Server, rd *render.Render) *confHandler {
 //	@Summary	Get full config.
 //	@Produce	json
 //	@Success	200	{object}	config.Config
+//	@Failure	503	{string}	string	"PD server is not ready."
 //	@Router		/config [get]
 func (h *confHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
+	// GET /config bypasses the redirector even on followers.
+	if h.svr.IsClosed() {
+		h.rd.JSON(w, http.StatusServiceUnavailable, errs.ErrServerNotStarted.FastGenByArgs().Error())
+		return
+	}
 	if !h.svr.GetMember().IsServing() {
 		localCfg := h.svr.GetConfig()
 		leaderCfg, err := h.getLeaderConfig()
