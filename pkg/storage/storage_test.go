@@ -436,3 +436,35 @@ func BenchmarkLoadRegionsByRandomMerge(b *testing.B) {
 		})
 	}
 }
+
+func TestRecoverBootstrapRegion(t *testing.T) {
+	re := require.New(t)
+	shared, local := NewStorageWithMemoryBackend(), NewStorageWithMemoryBackend()
+	s := NewCoreStorage(shared, local)
+	meta := &metapb.Region{Id: 42, Peers: []*metapb.Peer{{Id: 43, StoreId: 1}}}
+	re.NoError(shared.SaveRegion(meta))
+
+	// The etcd-only path already loaded its Regions.
+	region, err := RecoverBootstrapRegion(s)
+	re.NoError(err)
+	re.Nil(region)
+	TrySwitchRegionStorage(s, true)
+
+	// A previous etcd-backed Region store can have many records. Do not
+	// resurrect an arbitrary record when local storage is empty.
+	other := &metapb.Region{Id: 44}
+	re.NoError(shared.SaveRegion(other))
+	region, err = RecoverBootstrapRegion(s)
+	re.NoError(err)
+	re.Nil(region)
+	re.NoError(shared.DeleteRegion(other))
+	region, err = RecoverBootstrapRegion(s)
+	re.NoError(err)
+	re.NotNil(region)
+	re.Equal(meta, region.GetMeta())
+	var saved metapb.Region
+	ok, err := local.LoadRegion(meta.GetId(), &saved)
+	re.NoError(err)
+	re.True(ok)
+	re.Equal(meta, &saved)
+}
