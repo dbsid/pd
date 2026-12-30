@@ -452,6 +452,7 @@ func (s *Server) startClient() error {
 	if err != nil {
 		return errs.ErrNewEtcdClient.Wrap(err).GenWithStackByCause()
 	}
+	failpoint.InjectCall("beforeStartHTTPClient")
 	s.httpClient = etcdutil.CreateHTTPClient(tlsConfig)
 	return nil
 }

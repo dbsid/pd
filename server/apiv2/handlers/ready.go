@@ -36,6 +36,14 @@ import (
 
 // RegisterReadyCheck registers the ready check handlers.
 func RegisterReadyCheck(r *gin.RouterGroup) {
+	// These routes bypass the redirector. Wait for the running flag to
+	// publish storage and the etcd member before running any probe.
+	r = r.Group("", func(c *gin.Context) {
+		if c.MustGet(middlewares.ServerContextKey).(*server.Server).IsClosed() {
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+		}
+	})
+
 	// --- Liveness Checks ---
 	livezRegistry := NewCheckRegistry()
 	livezRegistry.register("etcd-serializable-read", checkEtcdSerializableRead)
@@ -255,6 +263,7 @@ type ReadyStatus struct {
 //	@Param			verbose	query	bool	false	"Whether to return details."
 //	@Success		200
 //	@Failure		500
+//	@Failure		503
 func Ready(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	err := checkLeaderPromotion(c.Request.Context(), svr)

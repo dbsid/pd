@@ -17,12 +17,16 @@ package api
 import (
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/pingcap/failpoint"
+
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/api"
 	"github.com/tikv/pd/tests"
@@ -92,5 +96,42 @@ func checkSliceResponse(re *require.Assertions, body []byte, servers map[string]
 			continue
 		}
 		re.True(h.Health)
+	}
+}
+
+func TestHealthDuringClientStartup(t *testing.T) {
+	re := require.New(t)
+	cluster, err := tests.NewTestCluster(t.Context(), 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+
+	pd := cluster.GetServer("pd1")
+	addr := pd.GetAddr()
+	paths := []string{
+		"/pd/api/v1/health", "/pd/health", "/pd/api/v1/config",
+		"/pd/api/v2/ready", "/pd/api/v2/ready?verbose",
+		"/pd/api/v2/readyz", "/pd/api/v2/readyz/leader-promotion",
+		"/pd/api/v2/livez", "/pd/api/v2/livez/etcd-serializable-read",
+	}
+	codes := make([]int, len(paths))
+	requestErrs := make([]error, len(paths))
+	const fp = "github.com/tikv/pd/server/beforeStartHTTPClient"
+	re.NoError(failpoint.EnableCall(fp, func() {
+		for i, path := range paths {
+			requestErrs[i] = testutil.CheckGetJSON(tests.TestDialClient, addr+path, nil, func(_ []byte, status int, _ http.Header) {
+				codes[i] = status
+			})
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+	re.NoError(pd.Run())
+	for i, path := range paths {
+		re.NoError(requestErrs[i], path)
+		re.Equal(http.StatusServiceUnavailable, codes[i], path)
+	}
+	re.NotEmpty(cluster.WaitLeader())
+	for _, path := range paths {
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, addr+path, nil, testutil.StatusOK(re)), path)
 	}
 }
