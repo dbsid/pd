@@ -34,6 +34,7 @@ import (
 	"go.etcd.io/etcd/server/v3/etcdserver"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -74,6 +75,26 @@ const (
 	// See: https://github.com/etcd-io/etcd/blob/d3e43d4de6f6d9575b489dd7850a85e37e0f6b6c/server/embed/config.go#L61
 	MaxEtcdTxnOps = 120
 )
+
+// IsTransientRPCError reports whether an etcd call failed during an election
+// or a temporary transport outage. The caller must supply the outer context
+// and reconcile any ambiguous write before retrying.
+func IsTransientRPCError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	// Raw protobuf RPCs return gRPC statuses while clientv3 can translate
+	// the same statuses into rpctypes.EtcdError.
+	cause := errors.Cause(err)
+	switch rpctypes.Error(cause) {
+	case context.DeadlineExceeded, rpctypes.ErrTimeout, rpctypes.ErrTimeoutDueToLeaderFail,
+		rpctypes.ErrTimeoutDueToConnectionLost, rpctypes.ErrTimeoutWaitAppliedIndex,
+		rpctypes.ErrLeaderChanged, rpctypes.ErrNoLeader, rpctypes.ErrNotLeader, rpctypes.ErrStopped:
+		return true
+	}
+	code := status.Code(cause)
+	return code == codes.Unavailable || code == codes.DeadlineExceeded
+}
 
 // CheckClusterID checks etcd cluster ID, returns an error if mismatch.
 // This function will never block even quorum is not satisfied.
