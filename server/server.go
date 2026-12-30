@@ -862,6 +862,15 @@ func (s *Server) bootstrapCluster(req *pdpb.BootstrapRequest) (*pdpb.BootstrapRe
 		log.Warn("flush the bootstrap region failed", errs.ZapError(err))
 	}
 
+	// Follower sync may already have loaded an empty local Region store.
+	// In that case Start skips the disk scan. Publish the committed Region
+	// now so a store that missed the bootstrap response can find it before
+	// it sends its first heartbeat.
+	if s.persistOptions.IsUseRegionStorage() {
+		meta := typeutil.DeepClone(req.GetRegion(), core.RegionFactory)
+		s.basicCluster.CheckAndPutRegion(core.NewRegionInfo(meta, nil, core.SetSource(core.Storage)))
+	}
+
 	if err := s.cluster.Start(s, true); err != nil {
 		return nil, err
 	}

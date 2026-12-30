@@ -895,6 +895,17 @@ func (c *RaftCluster) LoadClusterInfo() (*RaftCluster, error) {
 	if err = storage.TryLoadRegionsOnce(c.ctx, c.storage, c.CheckAndPutRegion); err != nil {
 		return nil, err
 	}
+	// The previous leader may have committed bootstrap just before it lost
+	// leadership, before either Region sync or the first heartbeat arrived.
+	if c.GetTotalRegionCount() == 0 {
+		region, err := storage.RecoverBootstrapRegion(c.storage)
+		if err != nil {
+			return nil, err
+		}
+		if region != nil {
+			c.CheckAndPutRegion(region)
+		}
+	}
 	log.Info("load regions",
 		zap.Int("count", c.GetTotalRegionCount()),
 		zap.Duration("cost", time.Since(start)),

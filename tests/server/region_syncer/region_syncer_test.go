@@ -27,8 +27,10 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -36,6 +38,36 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestBootstrapAfterEmptyRegionSync(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.UseRegionStorage = true
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	s := leader.GetServer()
+
+	// Reproduce a follower's empty local load before it becomes leader.
+	re.NoError(storage.TryLoadRegionsOnce(ctx, s.GetStorage(), s.GetBasicCluster().CheckAndPutRegion))
+	re.Empty(s.GetBasicCluster().GetRegions())
+	re.NoError(leader.BootstrapCluster())
+
+	// If TiKV misses the bootstrap response it needs this Region before
+	// it can start sending heartbeats.
+	const firstRegionID = 2 // tests.TestServer.BootstrapCluster
+	var saved metapb.Region
+	ok, err := s.GetStorage().LoadRegion(firstRegionID, &saved)
+	re.NoError(err)
+	re.True(ok)
+	region := leader.GetRegionInfoByID(firstRegionID)
+	re.NotNil(region)
+	re.True(proto.Equal(&saved, region.GetMeta()))
 }
 
 func TestRegionSyncer(t *testing.T) {
@@ -461,4 +493,61 @@ func waitRegionsPersisted(re *require.Assertions, server *tests.TestServer, regi
 		}
 		return true
 	})
+}
+
+func TestBootstrapBeforeLeaderChange(t *testing.T) {
+	for _, scenario := range []string{"stop", "transfer"} {
+		t.Run(scenario, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			// Keep the followers' local caches empty until promotion.
+			const fp = "github.com/tikv/pd/pkg/syncer/disableClientStreaming"
+			re.NoError(failpoint.Enable(fp, "return(true)"))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			cluster, err := tests.NewTestCluster(ctx, 3, func(conf *config.Config, _ string) {
+				conf.PDServerCfg.UseRegionStorage = true
+			})
+			re.NoError(err)
+			defer cluster.Destroy()
+			re.NoError(cluster.RunInitialServers())
+			old := cluster.WaitLeader()
+			re.NotEmpty(old)
+			for name, follower := range cluster.GetServers() {
+				if name != old {
+					testutil.Eventually(re, func() bool {
+						return storage.AreRegionsLoaded(follower.GetServer().GetStorage())
+					})
+					re.Empty(follower.GetServer().GetBasicCluster().GetRegions())
+				}
+			}
+			leader := cluster.GetServer(old)
+			re.NoError(leader.BootstrapCluster())
+			const id = 2 // tests.TestServer.BootstrapCluster
+			first := leader.GetRegionInfoByID(id).GetMeta()
+			if scenario == "stop" {
+				re.NoError(leader.Stop())
+			} else {
+				re.NoError(leader.ResignLeaderWithRetry())
+			}
+			current := cluster.WaitLeaderChange(old)
+			re.NotEmpty(current)
+			next := cluster.GetServer(current)
+			client, conn := testutil.MustNewGrpcClient(re, next.GetAddr())
+			defer conn.Close()
+			header := &pdpb.RequestHeader{ClusterId: next.GetClusterID()}
+			boot, err := client.IsBootstrapped(ctx, &pdpb.IsBootstrappedRequest{Header: header})
+			re.NoError(err)
+			re.True(boot.GetBootstrapped())
+			resp, err := client.GetRegionByID(ctx, &pdpb.GetRegionByIDRequest{Header: header, RegionId: id})
+			re.NoError(err)
+			re.Nil(resp.GetHeader().GetError())
+			re.NotNil(resp.GetRegion(), "promoted %s after %s", current, old)
+			re.True(proto.Equal(first, resp.GetRegion()))
+			var saved metapb.Region
+			ok, err := storage.RetrieveRegionStorage(next.GetServer().GetStorage()).LoadRegion(id, &saved)
+			re.NoError(err)
+			re.True(ok)
+			re.True(proto.Equal(first, &saved))
+		})
+	}
 }

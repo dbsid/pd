@@ -16,6 +16,7 @@ package storage
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -180,6 +181,41 @@ func TryLoadRegionsOnce(ctx context.Context, s Storage, f func(region *core.Regi
 		ps.regionLoaded = fromLeveldb
 	}
 	return nil
+}
+
+// RecoverBootstrapRegion restores the initial Region on promotion when local
+// sync has not received any Regions yet. The bootstrap transaction writes the
+// Region directly into etcd along with the first Store and cluster metadata.
+func RecoverBootstrapRegion(s Storage) (*core.RegionInfo, error) {
+	ps, ok := s.(*coreStorage)
+	if !ok || !ps.useRegionStorage.Load() {
+		return nil, nil
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	// Only accept a single bootstrap record. A previous etcd-based Region
+	// store can contain unrelated records. Avoid advancing the LoadRegions
+	// cursor so a failed local write is retried on the next promotion.
+	keys, values, err := ps.LoadRange(keypath.RegionPath(0), keypath.RegionPath(math.MaxUint64), 2)
+	if err != nil || len(values) != 1 {
+		return nil, err
+	}
+	meta := &metapb.Region{}
+	if err := meta.Unmarshal([]byte(values[0])); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if meta.GetId() == 0 || keys[0] != keypath.RegionPath(meta.GetId()) ||
+		len(meta.GetStartKey()) != 0 || len(meta.GetEndKey()) != 0 || len(meta.GetPeers()) != 1 {
+		return nil, nil
+	}
+	if err := ps.regionStorage.SaveRegion(meta); err != nil {
+		return nil, err
+	}
+	if err := ps.regionStorage.Flush(); err != nil {
+		return nil, err
+	}
+	return core.NewRegionInfo(meta, nil, core.SetSource(core.Storage)), nil
 }
 
 // LoadRegion loads one region from storage.
