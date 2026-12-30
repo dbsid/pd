@@ -71,6 +71,8 @@ func canonicalizeURLs(raws []string) ([]string, error) {
 	return out, nil
 }
 
+var errClientURLConflict = errors.New("advertised client URL conflict")
+
 // checkClientURLConflict rejects the member if any *other* member in the current
 // member list already advertises one of advertiseClientURLs. "Other" is decided
 // by peer URLs (unique per member), not name, so a different member that happens
@@ -126,7 +128,7 @@ func checkClientURLConflict(
 				return err
 			}
 			if orig, ok := self[canonOwned]; ok {
-				return errors.Errorf(
+				return errors.Annotatef(errClientURLConflict,
 					"advertise-client-urls %q is already used by member %q (id %d)",
 					orig, m.Name, m.ID)
 			}

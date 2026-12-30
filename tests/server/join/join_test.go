@@ -16,12 +16,18 @@ package join_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/config"
@@ -80,6 +86,8 @@ func TestSimpleJoin(t *testing.T) {
 func TestFailedAndDeletedPDJoinsPreviousCluster(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
+	originalTimeout := server.EtcdStartTimeout
+	t.Cleanup(func() { server.EtcdStartTimeout = originalTimeout })
 	server.EtcdStartTimeout = 10 * time.Second
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
@@ -112,6 +120,8 @@ func TestFailedAndDeletedPDJoinsPreviousCluster(t *testing.T) {
 func TestDeletedPDJoinsPreviousCluster(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
+	originalTimeout := server.EtcdStartTimeout
+	t.Cleanup(func() { server.EtcdStartTimeout = originalTimeout })
 	server.EtcdStartTimeout = 10 * time.Second
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
@@ -163,8 +173,7 @@ func TestFailedPDJoinsPreviousCluster(t *testing.T) {
 // tries to join while advertising a client URL already owned by another member
 // must be rejected before it can corrupt membership — even though its peer URL
 // is unique and --join points to a different string than the duplicated client
-// URL, so the `cfg.Join == cfg.AdvertiseClientUrls` self-join check does not
-// trigger.
+// URL, so the self-join check does not trigger.
 func TestJoinWithDuplicateClientURL(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
@@ -262,4 +271,109 @@ func waitForHealthyMembers(t *testing.T, cluster *tests.TestCluster) {
 		// Keep the existing health window required before another membership change.
 		return time.Since(healthySince) >= 5*time.Second
 	})
+}
+
+func TestJoinDuringPeerPublication(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+
+	// MemberAdd has committed, but pd2 has not published its name yet.
+	pd2, err := cluster.Join(ctx)
+	re.NoError(err)
+	const fp = "github.com/tikv/pd/server/join/waitForPeerPublication"
+	started := false
+	re.NoError(failpoint.EnableCall(fp, func() {
+		if !started {
+			started = true
+			re.NoError(pd2.Run())
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+	pd3, err := cluster.Join(ctx)
+	re.NoError(err)
+	re.True(started)
+	re.NoError(pd3.Run())
+	members, err := etcdutil.ListEtcdMembersLinearizable(ctx, pd3.GetEtcdClient())
+	re.NoError(err)
+	re.Len(members.Members, 3)
+	for _, m := range members.Members {
+		re.NotEmpty(m.Name)
+	}
+}
+
+func TestConcurrentJoin(t *testing.T) {
+	for _, seeds := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d members", seeds+2), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			cluster, err := tests.NewTestCluster(ctx, seeds)
+			re.NoError(err)
+			defer cluster.Destroy()
+			re.NoError(cluster.RunInitialServers())
+			re.NotEmpty(cluster.WaitLeader())
+			waitForHealthyMembers(t, cluster)
+			seed := cluster.GetLeaderServer()
+
+			// Both joiners must pass their quorum reads before either adds a
+			// member. A later retry should pass the same barrier immediately.
+			const fp = "github.com/tikv/pd/server/join/beforeMemberAdd"
+			var arrivals atomic.Int32
+			gate := make(chan struct{})
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if arrivals.Add(1) == 2 {
+					close(gate)
+				}
+				select {
+				case <-gate:
+				case <-ctx.Done():
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+			var cfgs [2]*config.Config
+			for i := range cfgs {
+				cfg, err := cluster.GetConfig().InitialServers[0].Generate()
+				re.NoError(err)
+				cfg.Name = fmt.Sprintf("joiner%d", i)
+				cfg.DataDir = t.TempDir()
+				cfg.ClientUrls, cfg.PeerUrls = tempurl.Alloc(), tempurl.Alloc()
+				cfg.AdvertiseClientUrls, cfg.AdvertisePeerUrls = cfg.ClientUrls, cfg.PeerUrls
+				cfg.InitialCluster, cfg.Join = "", seed.GetAddr()
+				cfgs[i] = cfg
+			}
+			var joined [2]*tests.TestServer
+			var errs [2]error
+			var wg sync.WaitGroup
+			for i, cfg := range cfgs {
+				wg.Go(func() {
+					joined[i], errs[i] = tests.NewTestServer(ctx, cfg, nil)
+					if errs[i] == nil {
+						errs[i] = joined[i].Run()
+					}
+				})
+			}
+			wg.Wait()
+			for _, s := range joined {
+				if s != nil {
+					defer func() { re.NoError(s.Destroy()) }()
+				}
+			}
+			for _, err := range errs {
+				re.NoError(err)
+			}
+			re.GreaterOrEqual(arrivals.Load(), int32(2))
+			members, err := etcdutil.ListEtcdMembersLinearizable(ctx, seed.GetEtcdClient())
+			re.NoError(err)
+			re.Len(members.Members, seeds+2)
+			for _, member := range members.Members {
+				re.NotEmpty(member.Name)
+			}
+		})
+	}
 }
